@@ -37,8 +37,10 @@ class DirichletMask:
         self._pseudo_boundary_cache = None
         self._pseudo_boundary_n = None
         self._pseudo_boundary_grid_shape = None
-        # K-P embedded boundary cache (used by solve_leapfrog)
+        # K-P embedded boundary cache (used by solve_leapfrog and the heat path)
         self._kp_cache = {}
+        # Same attribute BoundaryConditions exposes; read by the solvers.
+        self.is_time_dependent = callable(dirichlet_value)
 
     def get_mask(self, grid):
         # Cache the mask to avoid recomputing it at every time step
@@ -283,37 +285,20 @@ class DirichletMask:
     # K-P embedded boundary preprocessing (used by solve_leapfrog)
     # ------------------------------------------------------------------
 
-    def preprocess_kp(self, grid, c_sq_values: np.ndarray, gamma: float = 0.25):
+    def kp_ghosts(self, grid, gamma: float = 0.25) -> dict:
         """
-        Precompute the Kreiss-Petersson modified Laplacian matrix A and
-        boundary forcing function b_func for use with solve_leapfrog().
+        Classify grid points and express every ghost point (exterior point with
+        an interior axis neighbour) as a linear combination of interior dofs
+        plus the Dirichlet value at a boundary point x_Γ (Kreiss-Petersson
+        extrapolation with γ-stabilization).  Shared by the wave (leapfrog)
+        and heat (Euler/RK4) embedded-boundary paths.  Cached per grid shape.
 
-        Ghost points outside the domain are eliminated algebraically: their
-        values are expressed as linear combinations of interior dof values
-        plus the boundary condition, and substituted into the Laplacian rows
-        of the near-boundary interior points.  The result is a precomputed
-        sparse matrix A and time-dependent vector b(t) such that:
-
-            u_tt ≈ A @ u_interior + b(t) + F(t)
-
-        The γ-stabilization parameter prevents small-cell stiffness and
-        guarantees that the CFL condition k/h < 1/√2 is preserved for γ ≥ 0.25.
-
-        Parameters
-        ----------
-        grid        : Grid_2D
-        c_sq_values : ndarray of shape (Ny, Nx), c²(x,y) at each grid point
-        gamma       : stabilization parameter (must be ≥ 0.25)
-
-        Returns
-        -------
-        A                : csr_matrix, shape (N_int, N_int)
-        b_func           : callable(t: float) → ndarray of shape (N_int,)
-        interior_mask    : bool ndarray of shape (Ny, Nx), True = active dof
-        interior_to_full : int ndarray of shape (N_int,)
-        full_to_interior : int ndarray of shape (Ny*Nx,), -1 for non-interior
+        Returns a dict with point_class (0 interior, 1 near-boundary interior,
+        2 ghost, 3 far exterior), interior_mask, interior_to_full,
+        full_to_interior and ghost_data {flat_idx: {'linear_coeffs':
+        {full_idx: coeff}, 'bc_coeff', 'xG', 'yG'}}.
         """
-        cache_key = (grid.x_points, grid.y_points, gamma)
+        cache_key = ('ghosts', grid.x_points, grid.y_points, gamma)
         if cache_key in self._kp_cache:
             return self._kp_cache[cache_key]
 
@@ -453,6 +438,96 @@ class DirichletMask:
                     'xG':            x_Gamma,
                     'yG':            y_Gamma,
                 }
+
+        result = {
+            'point_class': point_class,
+            'interior_mask': interior_mask,
+            'interior_to_full': interior_to_full,
+            'full_to_interior': full_to_interior,
+            'ghost_data': ghost_data,
+        }
+        self._kp_cache[cache_key] = result
+        return result
+
+    def ghost_extension(self, grid, gamma: float = 0.25):
+        """
+        Sparse form of the ghost-point elimination, for building embedded
+        operators from any full-grid stencil matrix D (Nfull × Nfull):
+
+            u_full ≈ E @ u_int + scatter(bc_coeffs * g(x_Γ, y_Γ, t))
+
+        Returns (E, ghost_flat, bc_coeffs, xG, yG, interior_to_full) where E is
+        csr (Nfull × N_int); ghost rows hold the extrapolation weights, far
+        exterior rows are zero.  ghost_flat / bc_coeffs / xG / yG describe the
+        boundary-data part (one entry per ghost).
+        """
+        g = self.kp_ghosts(grid, gamma)
+        i2f, f2i = g['interior_to_full'], g['full_to_interior']
+        N_full, N_int = grid.x_points * grid.y_points, len(i2f)
+        rows = list(i2f); cols = list(range(N_int)); vals = [1.0] * N_int
+        ghost_flat, bc_coeffs, xG, yG = [], [], [], []
+        for flat_g, gd in g['ghost_data'].items():
+            for full_idx, c in gd['linear_coeffs'].items():
+                k = int(f2i[full_idx])
+                if k >= 0:
+                    rows.append(flat_g); cols.append(k); vals.append(c)
+            ghost_flat.append(flat_g); bc_coeffs.append(gd['bc_coeff'])
+            xG.append(gd['xG']); yG.append(gd['yG'])
+        E = sp.coo_matrix((vals, (rows, cols)), shape=(N_full, N_int)).tocsr()
+        return (E, np.array(ghost_flat, dtype=np.intp), np.array(bc_coeffs),
+                np.array(xG), np.array(yG), i2f)
+
+    def boundary_values(self, x, y, t):
+        """Dirichlet data at points (x, y) and time t (scalar or callable(x, y, t))."""
+        dv = self.dirichlet_value
+        if callable(dv):
+            return np.broadcast_to(np.asarray(dv(x, y, t), dtype=float), np.shape(x))
+        return np.full(np.shape(x), float(dv))
+
+    def preprocess_kp(self, grid, c_sq_values: np.ndarray, gamma: float = 0.25):
+        """
+        Precompute the Kreiss-Petersson modified Laplacian matrix A and
+        boundary forcing function b_func for use with solve_leapfrog().
+
+        Ghost points outside the domain are eliminated algebraically: their
+        values are expressed as linear combinations of interior dof values
+        plus the boundary condition, and substituted into the Laplacian rows
+        of the near-boundary interior points.  The result is a precomputed
+        sparse matrix A and time-dependent vector b(t) such that:
+
+            u_tt ≈ A @ u_interior + b(t) + F(t)
+
+        The γ-stabilization parameter prevents small-cell stiffness and
+        guarantees that the CFL condition k/h < 1/√2 is preserved for γ ≥ 0.25.
+
+        Parameters
+        ----------
+        grid        : Grid_2D
+        c_sq_values : ndarray of shape (Ny, Nx), c²(x,y) at each grid point
+        gamma       : stabilization parameter (must be ≥ 0.25)
+
+        Returns
+        -------
+        A                : csr_matrix, shape (N_int, N_int)
+        b_func           : callable(t: float) → ndarray of shape (N_int,)
+        interior_mask    : bool ndarray of shape (Ny, Nx), True = active dof
+        interior_to_full : int ndarray of shape (N_int,)
+        full_to_interior : int ndarray of shape (Ny*Nx,), -1 for non-interior
+        """
+        cache_key = (grid.x_points, grid.y_points, gamma)
+        if cache_key in self._kp_cache:
+            return self._kp_cache[cache_key]
+
+        Ny, Nx = grid.y_points, grid.x_points
+        h_x = grid.x_grid.delta
+        h_y = grid.y_grid.delta
+        g = self.kp_ghosts(grid, gamma)
+        point_class      = g['point_class']
+        interior_mask    = g['interior_mask']
+        interior_to_full = g['interior_to_full']
+        full_to_interior = g['full_to_interior']
+        ghost_data       = g['ghost_data']
+        N_int = len(interior_to_full)
 
         # ── Step 3: Build sparse matrix A (N_int × N_int) ────────────
         # Scale for each neighbor direction: 1/h² per direction

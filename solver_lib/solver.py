@@ -2,6 +2,7 @@ import numpy as np
 from sympy.utilities.lambdify import lambdify
 from typing import Union, Callable
 import sympy as sp
+import scipy.sparse as sps
 from grid import Grid_2D, VelocityGrid
 from boundary_conditions import BoundaryConditions, DirichletMask
 from differential_equation import DifferentialEquation
@@ -72,15 +73,25 @@ class Solver:
             if dx_order == 0 and dy_order == 0:
                 pass  # u term — coefficient only, no matrix
             elif dy_order == 0:
-                self.derivative_matrices[key] = grid.derivative_matrix(
-                    order=dx_order, direction='x')
+                self.derivative_matrices[key] = self._sparse_derivative(grid, dx_order, 'x')
             elif dx_order == 0:
-                self.derivative_matrices[key] = grid.derivative_matrix(
-                    order=dy_order, direction='y')
+                self.derivative_matrices[key] = self._sparse_derivative(grid, dy_order, 'y')
             else:  # (1, 1): u_xy = Dy @ Dx
-                Dx = grid.derivative_matrix(order=1, direction='x')
-                Dy = grid.derivative_matrix(order=1, direction='y')
-                self.derivative_matrices[key] = Dy @ Dx
+                Dx = self._sparse_derivative(grid, 1, 'x')
+                Dy = self._sparse_derivative(grid, 1, 'y')
+                self.derivative_matrices[key] = (Dy @ Dx).tocsr()
+
+    @staticmethod
+    def _sparse_derivative(grid: Grid_2D, order: int, direction: str):
+        """Same operator as grid.derivative_matrix(order, direction), built as a
+        sparse Kronecker product (the dense version needs O(N⁴) memory)."""
+        if direction == 'x':
+            D = grid.x_grid.derivative_matrix(order=order, accuracy_order=grid.accuracy_order,
+                                              strategy=grid.strategy)
+            return sps.kron(sps.identity(grid.y_points), sps.csr_matrix(D), format='csr')
+        D = grid.y_grid.derivative_matrix(order=order, accuracy_order=grid.accuracy_order,
+                                          strategy=grid.strategy)
+        return sps.kron(sps.csr_matrix(D), sps.identity(grid.x_points), format='csr')
 
     def init_grid(self, grid: Grid_2D, initial_condition: InitialConditionType, t_i: float) -> None:
         if callable(initial_condition):
@@ -157,9 +168,100 @@ class Solver:
         self.solution_history = np.zeros((self.t_points, self.grid.x_points * self.grid.y_points))
         self.solution_history[0] = self.initial_values.copy()
 
-    def solve_euler(self) -> np.ndarray:
+    # ------------------------------------------------------------------
+    # Embedded-boundary path for parabolic PDEs on a DirichletMask domain
+    # ------------------------------------------------------------------
+
+    def _embedded_setup(self, gamma: float) -> dict:
+        """
+        Restrict every spatial term to the interior dofs using the same
+        Kreiss-Petersson ghost-point elimination as solve_leapfrog():
+
+            D u  ≈  D_int @ u_int + G @ (bc_coeffs * g(x_Γ, y_Γ, t))
+
+        where D_int = D[interior, :] @ E and G = D[interior, ghosts].  The
+        Dirichlet condition is imposed at the true boundary instead of by
+        overwriting exterior grid points (a staircase, first-order boundary).
+        """
+        key = ('embedded', gamma)
+        cache = getattr(self, '_embedded_cache', {})
+        if key in cache:
+            return cache[key]
+        if self.grid.accuracy_order != 2:
+            raise ValueError(
+                "The embedded-boundary heat path needs accuracy_order=2: wider stencils "
+                "reach exterior points that have no ghost value.")
+        if (1, 1) in self.derivative_matrices:
+            raise NotImplementedError(
+                "Mixed u_xy terms are not supported on a DirichletMask domain "
+                "(their diagonal stencil reaches points with no ghost value).")
+        E, ghost_flat, bc_coeffs, xG, yG, i2f = self.bc.ghost_extension(self.grid, gamma)
+        ops = {}
+        for k, D in self.derivative_matrices.items():
+            D_rows = sps.csr_matrix(D)[i2f, :]
+            ops[k] = ((D_rows @ E).tocsr(), D_rows[:, ghost_flat].tocsr())
+        setup = {'ops': ops, 'i2f': i2f, 'ghost_flat': ghost_flat, 'bc_coeffs': bc_coeffs,
+                 'xG': xG, 'yG': yG,
+                 'xv': self.grid.xv.flatten()[i2f], 'yv': self.grid.yv.flatten()[i2f]}
+        cache[key] = setup
+        self._embedded_cache = cache
+        return setup
+
+    def _compute_dudt_embedded(self, u_int: np.ndarray, time: float, es: dict) -> np.ndarray:
+        dudt = np.zeros_like(u_int)
+        g_ghost = None
+        for key, coeff_func in self.coefficient_functions.items():
+            c = coeff_func(es['xv'], es['yv'], time)
+            if key == (0, 0):
+                dudt += c * u_int
+                continue
+            D_int, G = es['ops'][key]
+            term = D_int @ u_int
+            if G.nnz:
+                if g_ghost is None:
+                    g_ghost = es['bc_coeffs'] * self.bc.boundary_values(es['xG'], es['yG'], time)
+                term = term + G @ g_ghost
+            dudt += c * term
+        if self.source_function is not None:
+            dudt += self.source_function(es['xv'], es['yv'], time)
+        return dudt
+
+    def _full_field(self, u_int: np.ndarray, time: float, es: dict) -> np.ndarray:
+        """Interior values plus the Dirichlet data at exterior points (for plotting)."""
+        full = self.bc.boundary_values(self.grid.xv, self.grid.yv, time).flatten().copy()
+        full[es['i2f']] = u_int
+        return full
+
+    def _solve_parabolic_embedded(self, method: str, gamma: float) -> np.ndarray:
+        es = self._embedded_setup(gamma)
+        u = self.grid.values[es['i2f']].copy()
+        dt = self.t_delta
+        f = lambda v, t: self._compute_dudt_embedded(v, t, es)
+        self.solution_history[0] = self._full_field(u, self.t_array[0], es)
+        for step in range(1, self.t_points):
+            self.current_step = step
+            t_n = self.t_array[step - 1]
+            if method == 'euler':
+                u = u + dt * f(u, t_n)
+            else:
+                k1 = f(u, t_n)
+                k2 = f(u + 0.5 * dt * k1, t_n + 0.5 * dt)
+                k3 = f(u + 0.5 * dt * k2, t_n + 0.5 * dt)
+                k4 = f(u + dt * k3, t_n + dt)
+                u = u + (dt / 6) * (k1 + 2 * k2 + 2 * k3 + k4)
+            self.solution_history[step] = self._full_field(u, self.t_array[step], es)
+        self.grid.values = self.solution_history[-1].copy()
+        self.current_time = self.t_array[-1]
+        return self.solution_history
+
+    def solve_euler(self, gamma: float = 0.25) -> np.ndarray:
+        """Forward Euler.  On a DirichletMask domain the boundary is embedded
+        (K-P ghost points, stabilization ``gamma``); otherwise BCs are applied
+        on the grid edges after each step."""
         if self.time_derivative_order != 1:
             raise ValueError("solve_euler() only supports parabolic PDEs. Use solve_newmark() for hyperbolic.")
+        if isinstance(self.bc, DirichletMask):
+            return self._solve_parabolic_embedded('euler', gamma)
 
         for step in range(1, self.t_points):
             self.current_step = step
@@ -172,9 +274,14 @@ class Solver:
         self.current_time = self.t_array[-1]
         return self.solution_history
 
-    def solve_rk4(self) -> np.ndarray:
+    def solve_rk4(self, gamma: float = 0.25) -> np.ndarray:
+        """Classical RK4.  On a DirichletMask domain the boundary is embedded
+        (K-P ghost points, stabilization ``gamma``); otherwise BCs are applied
+        on the grid edges at each stage."""
         if self.time_derivative_order != 1:
             raise ValueError("solve_rk4() only supports parabolic PDEs. Use solve_newmark() for hyperbolic.")
+        if isinstance(self.bc, DirichletMask):
+            return self._solve_parabolic_embedded('rk4', gamma)
 
         for step in range(1, self.t_points):
             self.current_step = step

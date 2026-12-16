@@ -75,15 +75,18 @@ Axis-aligned Dirichlet/Neumann on 4 rectangle edges. Detects time-dependence aut
 #### `DirichletMask`
 Geometric mask BC for irregular domains. `mask_function(grid)` returns a bool array (`True` = outside domain).
 - `dirichlet_value`, `velocity_value` — enforced on masked points
-- **Heat path** (linear Collatz method):
-  - `get_pseudo_boundary_points(grid, n=1)` — finds interior points adjacent to boundary; returns fractional boundary distances `α`
-  - `compute_pseudo_boundary_derivative(grid, flat_idx, direction, d, n=1)` — builds local fractional-step stencil
-- **Wave path** (K-P method):
+- **Shared ghost-point elimination** (K-P method), used by both paths:
+  - `kp_ghosts(grid, gamma=0.25)` — classifies grid points and writes each ghost value as a linear combination of interior dofs plus the Dirichlet value at a boundary point. Cached.
+  - `ghost_extension(grid, gamma=0.25)` — the same as a sparse matrix `E` (full grid × interior dofs) plus the boundary-data terms, so any stencil matrix `D` becomes an interior operator `D[interior] @ E`.
+  - `dirichlet_value` may be a constant or `f(x, y, t)`.
+- **Heat path:** `solve_euler()` / `solve_rk4()` on a `DirichletMask` run on interior dofs with every spatial term built from `ghost_extension` (needs `accuracy_order=2`; no mixed `u_xy` terms). Exterior points in the output hold the Dirichlet data.
+- Older pseudo-boundary helpers (`get_pseudo_boundary_points`, `compute_pseudo_boundary_derivative`) are kept but no longer used by the solvers.
+- **Wave path:**
   - `preprocess_kp(grid, c_sq_values, gamma=0.25)` — classifies grid points (interior / near-boundary / ghost / exterior), algebraically eliminates ghost dofs by substituting normal-direction Lagrange interpolants, and returns `(A, b_func, interior_mask, interior_to_full, full_to_interior)`. Result is cached in `_kp_cache`.
 
 > **K-P method:** Ghost values are expressed as linear combinations of interior dofs and BC values using quadratic Lagrange interpolation along the inward normal. This yields a provably O(Δx²) scheme stable under CFL = Δt/h < 1/√2 (with γ ≥ 0.25). Inspired by Kreiss & Petersson (2006), *SIAM J. Sci. Comput.* 27(4), 1141–1167.
 >
-> **Linear Collatz (heat):** O(h) local truncation error at pseudo-boundary rows → O(Δx²) global solution error (dominated by boundary). Upgrade to Shortley–Weller for better accuracy.
+> **Measured convergence** (unit disk, exact Bessel solutions; max-norm error unless noted): heat RK4 order 1.82 → 1.91 (N = 41 → 161); heat on a non-convex star with time-dependent boundary data ≈ 2; wave leapfrog RMS order 1.82 → 1.98 (N = 41 → 641), max-norm ≈ 1.6 with the largest error at the disk centre.
 
 ---
 
@@ -116,13 +119,14 @@ equation, (x, y, t, u) = WaveEquation(c=1.0, gamma=0.0)
 `Solver(equation, grid, bc, t_i, t_f, t_points, initial_condition, initial_velocity=None)`
 
 **Parabolic:**
-- `solve_euler()` — forward Euler: `u^{n+1} = u^n + Δt · du/dt`
-- `solve_rk4()` — 4th-order Runge–Kutta
+- `solve_euler(gamma=0.25)` — forward Euler: `u^{n+1} = u^n + Δt · du/dt`
+- `solve_rk4(gamma=0.25)` — 4th-order Runge–Kutta
+- With a `DirichletMask` both use the embedded boundary (see above); `gamma` is the K-P stabilization. Derivative matrices are sparse.
 
 **Hyperbolic:**
 - `solve_leapfrog(gamma=0.25)` — explicit leapfrog using the precomputed K-P matrix:
   `u^{n+1} = 2u^n − u^{n-1} + Δt² [A u^n + b(t_n) + F(t_n)]`
-  Requires `DirichletMask` and time-independent c². Uses `u^{-1} = u^0 − Δt·u1` for 2nd-order startup.
+  Requires `DirichletMask` and time-independent c². Starts with `u^{-1} = u^0 − Δt·u1 + Δt²/2·(A u^0 + b + F)` (2nd order).
 - `solve_newmark(beta, gamma)` — implicit Newmark; requires `VelocityGrid`. Tracks explicit velocity history.
 
 **Accessors:**
