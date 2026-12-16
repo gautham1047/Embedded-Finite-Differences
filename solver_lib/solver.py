@@ -365,7 +365,7 @@ class Solver:
             u^{n+1} = 2 u^n - u^{n-1} + dt² [A u^n + b(t_n) + F(t_n)]
 
         Initialization (2nd-order start):
-            u^{-1} = u^0 - dt * u1
+            u^{-1} = u^0 - dt * u1 + dt²/2 * (A u^0 + b(t_0) + F(t_0))
 
         Parameters
         ----------
@@ -401,7 +401,6 @@ class Solver:
         # Initial conditions at interior dofs only
         u_curr = self.initial_values[interior_to_full].copy()   # u^0
         u1     = self.initial_velocity[interior_to_full]         # du/dt at t=0
-        u_prev = u_curr - self.t_delta * u1                      # u^{-1}
 
         def get_F(t):
             if self.source_function is None:
@@ -410,6 +409,12 @@ class Solver:
             if np.isscalar(F_full):
                 return np.full(N_int, float(F_full))
             return F_full.flatten()[interior_to_full]
+
+        # u^{-1} from a Taylor expansion backward in time, using the PDE for
+        # u_tt at t_0: u(-dt) ≈ u0 - dt·u1 + dt²/2·(A u0 + b + F).  Without the
+        # dt² term the start is only first-order accurate.
+        utt0 = A @ u_curr + b_func(self.t_i) + get_F(self.t_i)
+        u_prev = u_curr - self.t_delta * u1 + 0.5 * self.t_delta ** 2 * utt0
 
         # Allocate history: full grid arrays, exterior stays 0
         self.solution_history = np.zeros((self.t_points,
