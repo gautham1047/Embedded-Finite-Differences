@@ -387,26 +387,45 @@ class DirichletMask:
                 if not crossings:
                     continue
 
-                # Closest crossing → approximate boundary point x_Γ
+                # Closest crossing first → approximate boundary point x_Γ.
+                # If extrapolation along it is impossible (too few interior
+                # points behind it), fall back to the next crossing.
                 crossings.sort(key=lambda c: c[0])
                 xi_Gamma, x_Gamma, y_Gamma = crossings[0]
 
                 if xi_Gamma < 1e-15:
-                    continue  # ghost point is on the boundary itself
+                    # Ghost point lies on the boundary: its value is the BC.
+                    ghost_data[flat_g] = {'linear_coeffs': {}, 'bc_coeff': 1.0,
+                                          'xG': x_Gamma, 'yG': y_Gamma}
+                    continue
 
-                # Inward unit normal: from ghost toward x_Γ
-                dx = x_Gamma - x_g
-                dy = y_Gamma - y_g
-                nx_n = dx / xi_Gamma
-                ny_n = dy / xi_Gamma
+                interp = None
+                for xi_Gamma, x_Gamma, y_Gamma in crossings:
+                    # Inward unit direction: from ghost toward x_Γ
+                    nx_n = (x_Gamma - x_g) / xi_Gamma
+                    ny_n = (y_Gamma - y_g) / xi_Gamma
+                    interp = self._kp_interp_data(
+                        j, i, nx_n, ny_n, xi_Gamma,
+                        h_x, h_y, x_coords, y_coords, Nx, Ny, full_to_interior
+                    )
+                    if interp is not None:
+                        break
 
-                # Choose interpolation direction and compute grid-line data
-                interp = self._kp_interp_data(
-                    j, i, nx_n, ny_n, xi_Gamma,
-                    h_x, h_y, x_coords, y_coords, Nx, Ny, full_to_interior
-                )
                 if interp is None:
-                    continue  # couldn't find valid interpolation grid lines
+                    # Last resort: linear extrapolation through x_Γ and the
+                    # interior neighbor (2nd-order accurate ghost value).
+                    xi_Gamma, x_Gamma, y_Gamma = crossings[0]
+                    nb = (int(round(j + (y_Gamma - y_g) / xi_Gamma)),
+                          int(round(i + (x_Gamma - x_g) / xi_Gamma)))
+                    h_dir = h_y if nb[1] == i else h_x
+                    # u_G = (BC - (xi_Γ/h)·u_1) / (1 - xi_Γ/h)
+                    theta = xi_Gamma / h_dir
+                    ghost_data[flat_g] = {
+                        'linear_coeffs': {nb[0] * Nx + nb[1]: -theta / (1.0 - theta)},
+                        'bc_coeff': 1.0 / (1.0 - theta),
+                        'xG': x_Gamma, 'yG': y_Gamma,
+                    }
+                    continue
 
                 xi_I, flat_pts_I, weights_I, flat_pts_II, weights_II = interp
 
@@ -524,6 +543,11 @@ class DirichletMask:
             if not (0 <= j_line < Ny):
                 return None
             i_c = int(np.argmin(np.abs(x_coords - x_query)))
+            if abs(x_coords[i_c] - x_query) < 1e-12 * max(1.0, h_x):
+                # Query is on a grid node: the interpolant is just that value,
+                # so only that one point has to be an interior dof.
+                f = j_line * Nx + i_c
+                return ([f], np.array([1.0])) if full_to_interior[f] >= 0 else None
             i_c = np.clip(i_c, 1, Nx - 2)
             cols = [i_c - 1, i_c, i_c + 1]
             flats = [j_line * Nx + ic for ic in cols]
@@ -538,6 +562,9 @@ class DirichletMask:
             if not (0 <= i_line < Nx):
                 return None
             j_c = int(np.argmin(np.abs(y_coords - y_query)))
+            if abs(y_coords[j_c] - y_query) < 1e-12 * max(1.0, h_y):
+                f = j_c * Nx + i_line
+                return ([f], np.array([1.0])) if full_to_interior[f] >= 0 else None
             j_c = np.clip(j_c, 1, Ny - 2)
             rows = [j_c - 1, j_c, j_c + 1]
             flats = [jr * Nx + i_line for jr in rows]
